@@ -36,6 +36,7 @@ pytest.importorskip("ray")
 pytest.importorskip("vllm")
 
 from vllm.logprobs import Logprob
+from vllm.sampling_params import RequestOutputKind
 
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.vllm import vllm_async_server
@@ -385,9 +386,65 @@ def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, fini
 
         assert server.engine.sampling_params[0].logprob_token_ids is None
         assert output.token_ids == [5, 9] and output.stop_reason == stop_reason
-        assert output.extra_fields == {"global_steps": 7, "num_cached_tokens": 0}
+        assert output.extra_fields == {"global_steps": 7, "min_global_steps": 7, "num_cached_tokens": 0}
         assert server.engine.closed == 1
         assert server._admitting == 0
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    ("n", "caller_kind", "expected_kind"),
+    [
+        (None, None, RequestOutputKind.FINAL_ONLY),
+        (1, None, RequestOutputKind.FINAL_ONLY),
+        (None, RequestOutputKind.CUMULATIVE, RequestOutputKind.CUMULATIVE),
+        (2, None, RequestOutputKind.CUMULATIVE),
+    ],
+)
+def test_generate_requests_only_the_final_output_for_single_completions(monkeypatch, n, caller_kind, expected_kind):
+    """generate() reads only the finished output, so a single-completion request asks vLLM for FINAL_ONLY.
+
+    A caller's output_kind is kept. With n > 1, FINAL_ONLY would reorder outputs by sample index and change
+    which completion generate() reads, so vLLM's default is left in place.
+    """
+
+    async def main():
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5, 9])])
+        sampling_params = {"temperature": 1.0, "max_tokens": 2}
+        if n is not None:
+            sampling_params["n"] = n
+        if caller_kind is not None:
+            sampling_params["output_kind"] = caller_kind
+
+        output = await server.generate([1, 2, 3], sampling_params, "r")
+
+        assert server.engine.sampling_params[0].output_kind == expected_kind
+        assert output.token_ids == [5, 9] and output.stop_reason == "completed"
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    ("hook_updates", "expected_kind"),
+    [
+        ({"n": 2}, RequestOutputKind.CUMULATIVE),
+        ({"output_kind": RequestOutputKind.CUMULATIVE}, RequestOutputKind.CUMULATIVE),
+    ],
+)
+def test_generate_respects_preprocess_hook_n_and_output_kind(monkeypatch, hook_updates, expected_kind):
+    """output_kind defaulting runs after _preprocess_sampling_params, so hook overrides win."""
+
+    class _HookServer(vllm_async_server.vLLMHttpServer):
+        def _preprocess_sampling_params(self, sampling_params):
+            sampling_params.update(hook_updates)
+
+    async def main():
+        server = _make_generating_server(monkeypatch, _HookServer, [_request_output([5, 9])])
+        output = await server.generate([1, 2, 3], {"temperature": 1.0, "max_tokens": 2}, "r")
+
+        assert server.engine.sampling_params[0].output_kind == expected_kind
+        assert output.token_ids == [5, 9] and output.stop_reason == "completed"
 
     asyncio.run(main())
 
@@ -558,7 +615,7 @@ def test_cancelled_request_releases_barrier_and_aborts_in_engine():
     asyncio.run(main())
 
 
-def _salted(server):
+def _salted(server, carried_cache_salt_max_age=0):
     server.config = RolloutConfig(
         name="vllm",
         max_model_len=64,
@@ -566,6 +623,7 @@ def _salted(server):
         response_length=16,
         external_kv_cache_invalidation="salt",
         prefix_cache_namespace="run",
+        carried_cache_salt_max_age=carried_cache_salt_max_age,
     )
     return server
 
@@ -586,6 +644,139 @@ def test_salt_request_parked_across_weight_update_uses_new_version(monkeypatch):
         assert server.engine.prompts[0]["cache_salt"] == "run:8"
 
     asyncio.run(main())
+
+
+def test_request_spanning_a_keep_mode_weight_update_reports_its_start_version(monkeypatch):
+    """A weight sync that keeps in-flight requests can land mid-request: report start and end versions."""
+
+    async def main():
+        server = _salted(_make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])]))
+        generate_admitted = server._generate_admitted
+
+        async def weights_change_mid_request(**kwargs):
+            await server.set_global_steps(8)
+            return await generate_admitted(**kwargs)
+
+        monkeypatch.setattr(server, "_generate_admitted", weights_change_mid_request)
+
+        output = await server.generate([1, 2, 3], {}, "spans")
+
+        assert server.engine.prompts[0]["cache_salt"] == "run:7"
+        assert output.extra_fields["min_global_steps"] == 7
+        assert output.extra_fields["global_steps"] == 8
+
+    asyncio.run(main())
+
+
+def test_request_admitted_before_the_first_weight_version_reports_the_end_version(monkeypatch):
+    """Admitted while global_steps is still None and finished after the first set_global_steps: the start version
+    falls back to the end version, so a client's setdefault() never keeps None."""
+
+    async def main():
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])])
+        server.global_steps = None
+        generate_admitted = server._generate_admitted
+
+        async def first_version_mid_request(**kwargs):
+            await server.set_global_steps(0)
+            return await generate_admitted(**kwargs)
+
+        monkeypatch.setattr(server, "_generate_admitted", first_version_mid_request)
+
+        output = await server.generate([1, 2, 3], {}, "early")
+
+        assert output.extra_fields["min_global_steps"] == 0
+        assert output.extra_fields["global_steps"] == 0
+
+
+def test_carried_salt_pins_a_session_to_its_first_version_up_to_the_max_age(monkeypatch):
+    """With carried_cache_salt_max_age, a session keeps the salt of its first admitted version (so its later turns
+    reuse their own history KV) until that version is too old; other and new sessions use the current version."""
+
+    async def main():
+        outputs = [_request_output([5]) for _ in range(5)]
+        server = _salted(
+            _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, outputs),
+            carried_cache_salt_max_age=2,
+        )
+
+        async def turn(session):
+            server.engine.outputs = [_request_output([5])]
+            return await server.generate([1, 2, 3], {}, f"{session}-{len(server.engine.prompts)}", session_id=session)
+
+        first = await turn("episode")  # admitted at 7: pins 7
+        await server.set_global_steps(8)
+        second = await turn("episode")  # 1 version old: still 7
+        other = await turn("other")  # a new session at 8 never matches 7
+        await server.set_global_steps(10)
+        third = await turn("episode")  # 3 versions old > 2: re-pinned to 10
+
+        salts = [prompt["cache_salt"] for prompt in server.engine.prompts]
+        assert salts == ["run:7", "run:7", "run:8", "run:10"]
+        assert [o.extra_fields["salt_global_steps"] for o in (first, second, other, third)] == [7, 7, 8, 10]
+        # The admission version is still reported as the start version, independent of the pinned salt.
+        assert second.extra_fields["min_global_steps"] == 8
+
+    asyncio.run(main())
+
+
+def test_carried_salt_is_shared_by_sessions_pinned_to_the_same_version(monkeypatch):
+    """The salt holds the version, not the session: two sessions started at version 7 both keep "run:7" at version 8
+    (sharing a common prefix such as the system prompt), while a session started at 8 does not match them."""
+
+    async def main():
+        server = _salted(
+            _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])]),
+            carried_cache_salt_max_age=2,
+        )
+
+        async def turn(session):
+            server.engine.outputs = [_request_output([5])]
+            await server.generate([1, 2, 3], {}, f"{session}-{len(server.engine.prompts)}", session_id=session)
+
+        await turn("a")
+        await turn("b")
+        await server.set_global_steps(8)
+        await turn("a")
+        await turn("b")
+        await turn("c")
+        assert [prompt["cache_salt"] for prompt in server.engine.prompts] == [
+            "run:7",
+            "run:7",
+            "run:7",
+            "run:7",
+            "run:8",
+        ]
+
+    asyncio.run(main())
+
+
+def test_carried_salt_session_map_is_bounded(monkeypatch):
+    """Many sessions without a weight sync (e.g. a long evaluation) cannot grow the pinned-session map unbounded."""
+    monkeypatch.setattr(vllm_async_server, "_MAX_PINNED_SESSIONS", 3)
+    server = _salted(
+        _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, []), carried_cache_salt_max_age=2
+    )
+    for i in range(10):
+        server._session_salt_version(f"s{i}", 7)
+    assert list(server._session_salt_versions) == ["s7", "s8", "s9"]
+
+
+def test_carried_salt_is_off_by_default(monkeypatch):
+    async def main():
+        server = _salted(_make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])]))
+        await server.generate([1, 2, 3], {}, "r0", session_id="episode")
+        await server.set_global_steps(8)
+        server.engine.outputs = [_request_output([5])]
+        await server.generate([1, 2, 3], {}, "r1", session_id="episode")
+        assert [prompt["cache_salt"] for prompt in server.engine.prompts] == ["run:7", "run:8"]
+
+    asyncio.run(main())
+
+
+def test_carried_salt_requires_salt_mode():
+    with pytest.raises(ValueError, match="requires external_kv_cache_invalidation='salt'"):
+        RolloutConfig(name="vllm", max_model_len=64, prompt_length=32, response_length=16, carried_cache_salt_max_age=2)
 
 
 @pytest.mark.parametrize("mode,clear_cache,reset_connector", [("reset", True, []), ("salt", False, [False])])
